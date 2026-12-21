@@ -1,0 +1,129 @@
+name: hennessy-cdr-pipeline
+
+x-backend: &backend "https://github.com/hennessy-cdr-pipeline/backend.git#${BACKEND_REF:-2e60df4e512756ffb0cc2668d77ce4396bff2a86}"
+x-db-url: &db-url "postgres://cdr:cdr_local@postgres:5432/cdr?sslmode=disable&connect_timeout=5"
+x-ready: &ready
+  migrate:
+    condition: service_completed_successfully
+
+services:
+  postgres:
+    image: postgres:19.0
+    environment:
+      POSTGRES_DB: cdr
+      POSTGRES_USER: cdr
+      POSTGRES_PASSWORD: cdr_local
+    volumes:
+      - postgres_data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "cdr", "-d", "cdr"]
+      interval: 2s
+      timeout: 3s
+      retries: 45
+
+  migrate:
+    build:
+      context: *backend
+      dockerfile_inline: |
+        FROM postgres:19.0
+        COPY db/init/ /migrations/
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      PGHOST: postgres
+      PGUSER: cdr
+      PGDATABASE: cdr
+      PGPASSWORD: cdr_local
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        if [ "$$(psql -XAt -v ON_ERROR_STOP=1 -c "SELECT to_regclass('public.cdr_generation_runs') IS NULL")" = t ]; then
+          psql -X -1 -v ON_ERROR_STOP=1 -f /migrations/001-generator.sql
+        fi
+        for file in /migrations/*.sql; do
+          [ "$$file" = /migrations/001-generator.sql ] && continue
+          echo "Applying $$file"
+          psql -X -v ON_ERROR_STOP=1 -f "$$file"
+        done
+
+  generator-service:
+    build:
+      context: *backend
+      target: generator-service
+    depends_on: *ready
+    environment:
+      CDR_DATABASE_URL: *db-url
+    volumes:
+      - cdr_output:/output
+    command: ["-listen", "0.0.0.0:50051", "-out-dir", "/output"]
+
+  mediation:
+    build:
+      context: *backend
+      target: mediation
+    depends_on: *ready
+    environment:
+      CDR_DATABASE_URL: *db-url
+    volumes:
+      - cdr_output:/output:ro
+      - mediation_result:/results
+    command: ["-watch", "/output", "-result-dir", "/results", "-listen", "0.0.0.0:50052"]
+
+  reporting:
+    build:
+      context: *backend
+      target: reporting
+    depends_on:
+      <<: *ready
+      generator-service:
+        condition: service_started
+      mediation:
+        condition: service_started
+    environment:
+      CDR_DATABASE_URL: *db-url
+      CDR_GENERATOR_ADDR: generator-service:50051
+      CDR_MEDIATION_ADDR: mediation:50052
+      CDR_OUTPUT_DIR: /output
+    volumes:
+      - cdr_output:/output:ro
+    command: ["-listen", "0.0.0.0:8090"]
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8090/health"]
+      interval: 3s
+      timeout: 4s
+      retries: 30
+
+  frontend:
+    build:
+      context: "https://github.com/hennessy-cdr-pipeline/frontend.git#${FRONTEND_REF:-f39ee55067df2feeb7b371e9060d3b291f74b657}"
+      args:
+        VITE_API_MODE: http
+        VITE_API_BASE_URL: ""
+    depends_on:
+      reporting:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${FRONTEND_PORT:-8080}:80"
+    volumes:
+      - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1/health"]
+      interval: 3s
+      timeout: 4s
+      retries: 20
+
+  smoke:
+    profiles: [test]
+    image: python:3.13-alpine
+    depends_on:
+      frontend:
+        condition: service_healthy
+    volumes:
+      - ./tests:/tests:ro
+    command: ["python", "-u", "/tests/smoke.py", "http://frontend"]
+
+volumes:
+  postgres_data:
+  cdr_output:
+  mediation_result:
