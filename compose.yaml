@@ -1,6 +1,6 @@
 name: hennessy-cdr-pipeline
 
-x-backend: &backend "https://github.com/hennessy-cdr-pipeline/backend.git#${BACKEND_REF:-2e60df4e512756ffb0cc2668d77ce4396bff2a86}"
+x-backend: &backend "https://github.com/hennessy-cdr-pipeline/backend.git#${BACKEND_REF:-main}"
 x-db-url: &db-url "postgres://cdr:cdr_local@postgres:5432/cdr?sslmode=disable&connect_timeout=5"
 x-ready: &ready
   migrate:
@@ -96,7 +96,7 @@ services:
 
   frontend:
     build:
-      context: "https://github.com/hennessy-cdr-pipeline/frontend.git#${FRONTEND_REF:-f39ee55067df2feeb7b371e9060d3b291f74b657}"
+      context: "https://github.com/hennessy-cdr-pipeline/frontend.git#${FRONTEND_REF:-main}"
       args:
         VITE_API_MODE: http
         VITE_API_BASE_URL: ""
